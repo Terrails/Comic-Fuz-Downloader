@@ -13,14 +13,9 @@
 // @run-at            document-start
 // @grant             none
 
-// @require           https://cdn.jsdelivr.net/npm/crypto-js@4.1.1/crypto-js.js
-// @require           https://unpkg.com/axios/dist/axios.min.js
-// @require           https://unpkg.com/jszip@3.6.0/dist/jszip.min.js
-// @require           https://unpkg.com/jszip-utils@0.1.0/dist/jszip-utils.min.js
-// @require           https://unpkg.com/jszip@3.6.0/vendor/FileSaver.js
-// @require           https://unpkg.com/jquery@3.6.0/dist/jquery.min.js
-// @require           https://cdn.jsdelivr.net/npm/protobufjs@6.11.2/dist/protobuf.min.js
-// @require           https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js
+// @require           https://cdn.jsdelivr.net/npm/jszip@3.10.2/dist/jszip.min.js
+// @require           https://cdn.jsdelivr.net/npm/jquery@4.1.0/dist/jquery.min.js
+// @require           https://cdn.jsdelivr.net/npm/protobufjs@8.8.1/dist/protobuf.min.js
 // @require           https://cdn.jsdelivr.net/npm/piexifjs@1.0.6/piexif.min.js
 
 // @homepageURL       https://github.com/Terrails/Comic-Fuz-Downloader
@@ -155,34 +150,64 @@
   const imgBaseUrl = 'https://img.comic-fuz.com'
   const apiBaseUrl = 'https://api.comic-fuz.com'
 
-  const client = axios.create({
-    baseURL: imgBaseUrl,
-    // Images require the `fuz_image_token` cookie set by the viewer API
-    withCredentials: true,
-    ...DEFAULT_CONFIGS,
-  })
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-  client.interceptors.response.use(null, (error) => {
-    if (error.config && shouldRetry(error)) {
-      const { __retryCount: retryCount = 0 } = error.config
-      error.config.__retryCount = retryCount + 1
-      const delay = error.config.retryDelay
-      return new Promise((resolve) => {
-        setTimeout(() => resolve(client(error.config)), delay)
-      })
+  const debounce = (fn, ms) => {
+    let timer
+    return (...args) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => fn(...args), ms)
     }
-    return Promise.reject(error)
-  })
-
-  const shouldRetry = (error) => {
-    const { maxRetries, __retryCount: retryCount = 0 } = error.config
-    if (retryCount < maxRetries) {
-      return true
-    }
-    return false
   }
 
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+  // Fetches an image as bytes, retrying on failure.
+  // Images require the `fuz_image_token` cookie set by the viewer API.
+  async function fetchImage(imageUrl) {
+    const { timeout, maxRetries, retryDelay } = DEFAULT_CONFIGS
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await fetch(`${imgBaseUrl}${imageUrl}`, {
+          credentials: 'include',
+          signal: timeout ? AbortSignal.timeout(timeout) : undefined,
+        })
+        if (!res.ok) {
+          throw new Error(`Image request returned ${res.status}`)
+        }
+        return new Uint8Array(await res.arrayBuffer())
+      } catch (err) {
+        if (attempt >= maxRetries) throw err
+        await delay(retryDelay)
+      }
+    }
+  }
+
+  const hexToBytes = hex => new Uint8Array(hex.match(/../g).map(byte => parseInt(byte, 16)))
+
+  async function decryptAesCbc(data, keyHex, ivHex) {
+    const key = await crypto.subtle.importKey('raw', hexToBytes(keyHex), 'AES-CBC', false, ['decrypt'])
+    const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: hexToBytes(ivHex) }, key, data)
+    return new Uint8Array(plain)
+  }
+
+  // Converts bytes to a "binary string" (one char per byte), the format piexifjs works with
+  function bytesToBinaryString(bytes) {
+    let result = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      result += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
+    }
+    return result
+  }
+
+  function saveBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+  }
 
   class Comic {
     constructor (path, request, response) {
@@ -282,25 +307,13 @@
     await comic.fetchMetadata()
   }
 
+  // Returns the image as a binary string
   async function decryptImage({imageUrl, encryptionKey, iv}) {
-    const res = await client.get(imageUrl, {
-      responseType: 'arraybuffer',
-    })
-
+    const data = await fetchImage(imageUrl)
     if (!imageUrl.includes('.enc')) {
-      return btoa([].reduce.call(new Uint8Array(res.data),function(p,c){return p+String.fromCharCode(c)},''))
+      return bytesToBinaryString(data)
     }
-
-    const cipherParams = CryptoJS.lib.CipherParams.create({
-      ciphertext: CryptoJS.lib.WordArray.create(res.data)
-    })
-    const key = CryptoJS.enc.Hex.parse(encryptionKey)
-    const _iv = CryptoJS.enc.Hex.parse(iv)
-    const dcWordArray = CryptoJS.AES.decrypt(cipherParams, key, {
-      iv: _iv,
-      mode: CryptoJS.mode.CBC,
-    })
-    return dcWordArray.toString(CryptoJS.enc.Base64)
+    return bytesToBinaryString(await decryptAesCbc(data, encryptionKey, iv))
   }
 
   $(document).ready($ => {
@@ -372,7 +385,7 @@
       })
 
       $('#downloadFrom').val(1)
-      $('#downloadFrom').on('input', _.debounce(() => {
+      $('#downloadFrom').on('input', debounce(() => {
         if (!$('#downloadFrom').val()) return
 
         const max = Math.min(+$('#downloadFrom').attr('max'), +$('#downloadTo').val())
@@ -384,7 +397,7 @@
       }, 300))
 
       $('#downloadTo').val(maxLength)
-      $('#downloadTo').on('input', _.debounce(() => {
+      $('#downloadTo').on('input', debounce(() => {
         if (!$('#downloadTo').val()) return
 
         const min = Math.max(+$('#downloadTo').attr('min'), +$('#downloadFrom').val())
@@ -504,7 +517,7 @@
       const content = await zip.generateAsync({ type: 'blob' }, ({ percent }) => {
         setText(`Packaging: ${percent.toFixed(2)}%`)
       })
-      saveAs(content, `${zipName}.zip`)
+      saveBlob(content, `${zipName}.zip`)
     }
 
     function getNameFromMetadata(metadata) {
@@ -532,25 +545,25 @@
       }
     }
 
-    function addImageToZip(name, base64Data, zip) {
-      zip.file(name, base64Data, {
-        base64: true,
+    function addImageToZip(name, binaryData, zip) {
+      zip.file(name, binaryData, {
+        binary: true,
       })
     }
 
-    function modifyExif(base64Data) {
-      const imageString = atob(base64Data)
-      const exif = piexif.load(imageString)
+    // Sets the image resolution to 72 DPI; keeps the image unchanged if that fails
+    function modifyExif(imageString) {
+      try {
+        const exif = piexif.load(imageString)
 
-      exif['0th'][piexif.ImageIFD.XResolution] = [720000,10000]
-      exif['0th'][piexif.ImageIFD.YResolution] = [720000,10000]
+        exif['0th'][piexif.ImageIFD.XResolution] = [720000,10000]
+        exif['0th'][piexif.ImageIFD.YResolution] = [720000,10000]
 
-      const newExifDump = piexif.dump(exif)
-
-      const newData = piexif.insert(newExifDump, imageString)
-      const newBase64 = btoa(newData)
-
-      return newBase64
+        return piexif.insert(piexif.dump(exif), imageString)
+      } catch (err) {
+        console.warn('[Comic Fuz Downloader] Could not set image DPI', err)
+        return imageString
+      }
     }
   })
 })()
