@@ -35,7 +35,7 @@ First release of this fork.
 - Replace the external protobuf message file with a small inline schema.
 - Trim dependencies:
   - Remove axios, crypto-js, lodash, FileSaver and jszip-utils, using built-in browser features (`fetch`, Web Crypto, download links) instead.
-  - Update jszip to 3.10.2, jQuery to 3.7.1 and protobufjs to 8.8.1, all pinned to exact versions.
+  - Update jszip to 3.10.2, jQuery to 4.1.0 and protobufjs to 8.8.1, all pinned to exact versions.
 - Keep a page in the zip even if setting its DPI fails, instead of leaving it out.
 - Log initialization errors to the browser console.
 
