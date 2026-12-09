@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name              Comic Fuz Downloader
 // @name:en           Comic Fuz Downloader
-// @namespace         http://circleliu.cn
-// @version           0.4.10
-// @description       Userscript for download comics on Comic Fuz
-// @description:en    Userscript for download comics on Comic Fuz
-// @author            Circle
+// @namespace         https://github.com/Terrails
+// @version           1.0.0
+// @description       Download comics from the Comic Fuz reader as a zip (based on CircleLiu's Comic Fuz Downloader)
+// @description:en    Download comics from the Comic Fuz reader as a zip (based on CircleLiu's Comic Fuz Downloader)
+// @author            Terrails (original by CircleLiu)
 // @license           MIT
 // @match             https://comic-fuz.com/book/viewer*
 // @match             https://comic-fuz.com/magazine/viewer*
@@ -23,11 +23,10 @@
 // @require           https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js
 // @require           https://cdn.jsdelivr.net/npm/piexifjs@1.0.6/piexif.min.js
 
-// @require           https://greasyfork.org/scripts/435461-comic-fuz-downloader-protobuf-message/code/Comic%20Fuz%20Downloader%20Protobuf%20Message.js?version=987894
-
-// @homepageURL       https://circleliu.github.io/Comic-Fuz-Downloader/
-// @supportURL        https://github.com/CircleLiu/Comic-Fuz-Downloader
-// @updateURL         https://circleliu.github.io/Comic-Fuz-Downloader/comic-fuz-downloader.user.js
+// @homepageURL       https://github.com/Terrails/Comic-Fuz-Downloader
+// @supportURL        https://github.com/Terrails/Comic-Fuz-Downloader/issues
+// @updateURL         https://raw.githubusercontent.com/Terrails/Comic-Fuz-Downloader/main/comic-fuz-downloader.user.js
+// @downloadURL       https://raw.githubusercontent.com/Terrails/Comic-Fuz-Downloader/main/comic-fuz-downloader.user.js
 // ==/UserScript==
 
 ;(function () {
@@ -44,13 +43,122 @@
     retryDelay: 1000,
   }
 
-  const api = getApi()
+  // Subset of the site's protobuf schema (only the fields this script needs).
+  // Field numbers were taken from the comic-fuz.com web bundle.
+  const PROTO = `
+    syntax = "proto3";
+    package v1;
+
+    message DeviceInfo {
+      enum DeviceType { IOS = 0; ANDROID = 1; BROWSER = 2; }
+      DeviceType deviceType = 3;
+    }
+
+    message UserPoint {
+      uint32 event = 1;
+      uint32 paid = 2;
+    }
+
+    message ViewerMode {
+      enum ImageQuality { NORMAL = 0; HIGH = 1; }
+      ImageQuality imageQuality = 1;
+    }
+
+    message Sns {
+      string body = 1;
+      string url = 2;
+    }
+
+    message ViewerPage {
+      message Image {
+        string imageUrl = 1;
+        string urlScheme = 2;
+        string iv = 3;
+        string encryptionKey = 4;
+        uint32 imageWidth = 5;
+        uint32 imageHeight = 6;
+        bool isExtraPage = 7;
+      }
+      Image image = 1;
+    }
+
+    message BookIssue {
+      uint32 bookIssueId = 1;
+      string bookIssueName = 2;
+    }
+
+    message MagazineIssue {
+      uint32 magazineIssueId = 1;
+      string magazineIssueName = 2;
+      string magazineName = 17;
+    }
+
+    message Manga {
+      uint32 mangaId = 1;
+      string mangaName = 2;
+    }
+
+    message BookViewer3Request {
+      DeviceInfo deviceInfo = 1;
+      uint32 bookIssueId = 2;
+      bool purchaseRequest = 3;
+      uint32 consumePaidPoint = 4;
+      ViewerMode viewerMode = 5;
+    }
+
+    message BookViewer3Response {
+      repeated ViewerPage pages = 1;
+      Sns sns = 3;
+      BookIssue bookIssue = 8;
+    }
+
+    message MagazineViewer3Request {
+      DeviceInfo deviceInfo = 1;
+      uint32 magazineIssueId = 2;
+      bool purchaseRequest = 3;
+      uint32 consumePaidPoint = 4;
+      ViewerMode viewerMode = 5;
+    }
+
+    message MagazineViewer3Response {
+      message Content {
+        uint32 startPage = 1;
+        string mangaName = 2;
+      }
+      repeated ViewerPage pages = 1;
+      Sns sns = 3;
+      repeated Content tableOfContents = 4;
+      MagazineIssue magazineIssue = 9;
+    }
+
+    message WebMangaViewer2Request {
+      DeviceInfo deviceInfo = 1;
+      bool useTicket = 2;
+      UserPoint consumePoint = 3;
+      uint32 chapterId = 4;
+    }
+
+    message WebMangaViewer2Response {
+      message ViewerData {
+        string viewerTitle = 1;
+        repeated ViewerPage pages = 2;
+      }
+      ViewerData viewerData = 2;
+      Sns sns = 4;
+      Manga manga = 11;
+      uint32 chapterId = 12;
+    }
+  `
+  const root = protobuf.parse(PROTO).root
+  const protoType = (name) => root.lookupType(`v1.${name}`)
 
   const imgBaseUrl = 'https://img.comic-fuz.com'
   const apiBaseUrl = 'https://api.comic-fuz.com'
 
   const client = axios.create({
     baseURL: imgBaseUrl,
+    // Images require the `fuz_image_token` cookie set by the viewer API
+    withCredentials: true,
     ...DEFAULT_CONFIGS,
   })
 
@@ -79,7 +187,7 @@
   class Comic {
     constructor (path, request, response) {
       const deviceInfo = {
-        deviceType: 2,
+        deviceType: root.lookupEnum('v1.DeviceInfo.DeviceType').values.BROWSER,
       }
       this.url = `${apiBaseUrl}/v1/${path}`
       this.requestBody = {
@@ -95,6 +203,9 @@
         credentials: 'include',
         body: this.request.encode(this.requestBody).finish(),
       })
+      if (!response.ok) {
+        throw new Error(`Viewer API returned ${response.status}`)
+      }
       this.metadata = await this.decodeResponse(response)
     }
 
@@ -107,7 +218,7 @@
 
   class Book extends Comic {
     constructor (bookIssueId) {
-      super('book_viewer_2', api.v1.BookViewer2Request, api.v1.BookViewer2Response)
+      super('book_viewer_3', protoType('BookViewer3Request'), protoType('BookViewer3Response'))
       this.requestBody = {
         deviceInfo: this.requestBody.deviceInfo,
         bookIssueId,
@@ -119,7 +230,7 @@
 
   class Magazine extends Comic {
     constructor (magazineIssueId) {
-      super('magazine_viewer_2', api.v1.MagazineViewer2Request, api.v1.MagazineViewer2Response)
+      super('magazine_viewer_3', protoType('MagazineViewer3Request'), protoType('MagazineViewer3Response'))
       this.requestBody = {
         deviceInfo: this.requestBody.deviceInfo,
         magazineIssueId,
@@ -131,7 +242,7 @@
 
   class Manga extends Comic {
     constructor (chapterId) {
-      super('manga_viewer', api.v1.MangaViewerRequest, api.v1.MangaViewerResponse)
+      super('web_manga_viewer_2', protoType('WebMangaViewer2Request'), protoType('WebMangaViewer2Response'))
       this.requestBody = {
         deviceInfo: this.requestBody.deviceInfo,
         chapterId,
@@ -141,6 +252,14 @@
         },
         useTicket: false,
       }
+    }
+
+    async fetchMetadata() {
+      await super.fetchMetadata()
+      // web_manga_viewer_2 nests pages/title under `viewerData`
+      const { viewerData } = this.metadata
+      this.metadata.pages = viewerData?.pages ?? []
+      this.metadata.viewerTitle = viewerData?.viewerTitle ?? ''
     }
   }
 
@@ -185,8 +304,8 @@
   }
 
   $(document).ready($ => {
-    const downloadIcon = 'https://circleliu.github.io/Comic-Fuz-Downloader/icons/download.png'
-    const loadingIcon = 'https://circleliu.github.io/Comic-Fuz-Downloader/icons/loading.gif'
+    const downloadIcon = 'https://raw.githubusercontent.com/Terrails/Comic-Fuz-Downloader/main/icons/download.png'
+    const loadingIcon = 'https://raw.githubusercontent.com/Terrails/Comic-Fuz-Downloader/main/icons/loading.gif'
     // const downloadIcon = 'http://localhost:5000/icons/download.png'
     // const loadingIcon = 'http://localhost:5000/icons/loading.gif'
     const divDownload = $(`
@@ -343,6 +462,7 @@
             initRange()
             setDownloaderReady()
           } catch (err) {
+            console.error('[Comic Fuz Downloader]', err)
             setDownloaderReady('Initialization failed!')
           }
           break
